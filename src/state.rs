@@ -191,7 +191,7 @@ impl GatewayState {
             if guard.last_known_digests.len() > 5000 {
                 let mut entries: Vec<(String, KnownDigestEntry)> =
                     guard.last_known_digests.drain().collect();
-                entries.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+                entries.sort_by_key(|a| std::cmp::Reverse(a.1.updated_at));
                 entries.truncate(4000);
                 guard.last_known_digests = entries.into_iter().collect();
             }
