@@ -1,10 +1,19 @@
 [package]
 name = "registry-mirror-proxy"
-version = "0.1.0"
-edition = "2018"
+version = "2.0.0"
+edition = "2021"
+description = "High-performance OCI Registry V2 Smart Pull-Through & Group Gateway without docker.sock"
+license = "MIT"
 
 [dependencies]
-hyper = "0.14"
-tokio = { version = "1", features = ["full"] }
-hyperlocal = "0.8"
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hyper = { version = "0.14", features = ["server", "client", "http1", "stream", "tcp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "signal"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
