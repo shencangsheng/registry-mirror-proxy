@@ -41,6 +41,10 @@ flowchart LR
 | `DOCKER_TAG_TTL` | `60` | 可变 Tag Digest 防抖秒数（`0` = 每次 pull 实时校验上游） |
 | `DOCKER_PRIVATE_PREFIXES` | *(空)* | 优先路由至私有 Hosted 仓库的前缀（逗号分隔，如 `mycorp,internal`） |
 | `GATEWAY_STATE_FILE` | `/var/lib/registry/.easy-gateway-state.json` | 已知 Tag Digest 与私有仓库索引持久化路径 |
+| `GATEWAY_ACCESS_LOG` | `true` | 是否开启请求访问日志与 Blob 流式传输日志（`true`/`false`） |
+| `GATEWAY_MANIFEST_TIMEOUT_SECS` | `180` | 上游 Manifest 校验与拉取超时秒数（`0` = 不限制） |
+| `GATEWAY_BLOB_HEADER_TIMEOUT_SECS` | `300` | Blob 响应头等待超时秒数（`0` = 不限制） |
+| `GATEWAY_BLOB_IDLE_TIMEOUT_SECS` | `600` | Blob 流式传输单块空闲超时秒数（`0` = 不限制） |
 
 ## CLI 与管理接口
 

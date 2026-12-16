@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::future::Future;
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::body::{Bytes, HttpBody};
 use hyper::client::HttpConnector;
@@ -42,6 +44,7 @@ const HOP_BY_HOP_HEADERS: [&str; 8] = [
 
 const MAX_ADMIN_BODY_BYTES: usize = 64 * 1024;
 const MAX_MANIFEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const LOCAL_BACKEND_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum V2Route {
@@ -57,12 +60,36 @@ pub enum V2Route {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StreamAccessLogged;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryStreamFailure {
+    Timeout,
+    Transport,
+}
+
+pub async fn run_with_optional_timeout<F, T>(
+    timeout_secs: u64,
+    fut: F,
+) -> Result<T, tokio::time::error::Elapsed>
+where
+    F: Future<Output = T>,
+{
+    if timeout_secs == 0 {
+        Ok(fut.await)
+    } else {
+        tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await
+    }
+}
+
 pub fn build_http_client() -> HttpClient {
     let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    connector.set_connect_timeout(Some(Duration::from_secs(15)));
+    connector.set_keepalive(Some(Duration::from_secs(30)));
     connector.set_nodelay(true);
     Client::builder()
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(60))
         .http1_preserve_header_case(true)
         .build(connector)
 }
@@ -281,11 +308,58 @@ async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Bytes, St
     Ok(Bytes::from(buf))
 }
 
+fn resolve_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real_ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[derive(Debug)]
 struct BufferedBackendResp {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+}
+
+#[derive(Debug)]
+enum BackendFetchError {
+    Timeout(String),
+    Other(String),
+}
+
+impl std::fmt::Display for BackendFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackendFetchError::Timeout(msg) | BackendFetchError::Other(msg) => f.write_str(msg),
+        }
+    }
 }
 
 async fn fetch_backend_buffered(
@@ -295,12 +369,12 @@ async fn fetch_backend_buffered(
     path_and_query: &str,
     req_headers: &HeaderMap,
     override_accept: Option<&str>,
-    timeout_dur: Duration,
-) -> Result<BufferedBackendResp, String> {
+    timeout_secs: u64,
+) -> Result<BufferedBackendResp, BackendFetchError> {
     let full_url = format!("{base_url}{path_and_query}");
     let uri: Uri = full_url
         .parse()
-        .map_err(|e| format!("invalid backend URI '{full_url}': {e}"))?;
+        .map_err(|e| BackendFetchError::Other(format!("invalid backend URI '{full_url}': {e}")))?;
 
     let mut out_req = Request::builder().method(method.clone()).uri(uri);
     if let Some(headers_mut) = out_req.headers_mut() {
@@ -324,12 +398,18 @@ async fn fetch_backend_buffered(
 
     let req = out_req
         .body(Body::empty())
-        .map_err(|e| format!("request build error: {e}"))?;
+        .map_err(|e| BackendFetchError::Other(format!("request build error: {e}")))?;
 
-    let resp = tokio::time::timeout(timeout_dur, client.request(req))
+    let resp = run_with_optional_timeout(timeout_secs, client.request(req))
         .await
-        .map_err(|_| format!("timeout contacting {base_url}"))?
-        .map_err(|e| format!("transport error contacting {base_url}: {e}"))?;
+        .map_err(|_| {
+            BackendFetchError::Timeout(format!(
+                "timeout ({timeout_secs}s) contacting {base_url}"
+            ))
+        })?
+        .map_err(|e| {
+            BackendFetchError::Other(format!("transport error contacting {base_url}: {e}"))
+        })?;
 
     let status = resp.status();
     let mut headers = HeaderMap::new();
@@ -346,12 +426,17 @@ async fn fetch_backend_buffered(
     {
         Bytes::new()
     } else {
-        tokio::time::timeout(
-            timeout_dur,
+        run_with_optional_timeout(
+            timeout_secs,
             read_body_bounded(resp.into_body(), MAX_MANIFEST_BODY_BYTES),
         )
         .await
-        .map_err(|_| format!("timeout reading response body from {base_url}"))??
+        .map_err(|_| {
+            BackendFetchError::Timeout(format!(
+                "timeout ({timeout_secs}s) reading response body from {base_url}"
+            ))
+        })?
+        .map_err(BackendFetchError::Other)?
     };
 
     Ok(BufferedBackendResp {
@@ -390,130 +475,210 @@ fn buffered_to_client_response(
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn handle_http_request(
     req: Request<Body>,
     client: HttpClient,
     state: Arc<GatewayState>,
 ) -> Result<Response<Body>, Infallible> {
+    handle_http_request_with_addr(req, client, state, None).await
+}
+
+pub async fn handle_http_request_with_addr(
+    req: Request<Body>,
+    client: HttpClient,
+    state: Arc<GatewayState>,
+    peer_ip: Option<IpAddr>,
+) -> Result<Response<Body>, Infallible> {
+    let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| q.to_string());
     let route = classify_v2_path(&path);
+    let client_ip = resolve_client_ip(req.headers(), peer_ip);
+    let range_hdr = header_str(req.headers(), "range");
 
-    // 1. Registry V2 Root Ping
-    if route == V2Route::RootPing && (method == Method::GET || method == Method::HEAD) {
-        return Ok(build_json_response(
-            StatusCode::OK,
-            &[],
-            b"{}",
-            method == Method::HEAD,
+    let resp = dispatch_http_request(
+        req,
+        &method,
+        &path,
+        query.as_deref(),
+        &route,
+        &client_ip,
+        started,
+        client,
+        Arc::clone(&state),
+    )
+    .await;
+
+    let should_log = state.config.access_log
+        && resp.extensions().get::<StreamAccessLogged>().is_none()
+        && !(route == V2Route::AdminStatus && resp.status().is_success());
+
+    if should_log {
+        let elapsed_ms = started.elapsed().as_millis();
+        let status = resp.status().as_u16();
+        let cache_tag = header_str(resp.headers(), "x-easy-mirror-cache");
+        let source_tag = header_str(resp.headers(), "x-easy-mirror-source");
+        let badge = if !cache_tag.is_empty() {
+            cache_tag
+        } else if !source_tag.is_empty() {
+            source_tag
+        } else {
+            match route {
+                V2Route::RootPing => "ping".to_string(),
+                V2Route::Catalog => "catalog".to_string(),
+                V2Route::AdminStatus | V2Route::AdminRefresh | V2Route::AdminTtl => {
+                    "admin".to_string()
+                }
+                V2Route::BlobUpload { .. } => "hosted-upload".to_string(),
+                _ => String::new(),
+            }
+        };
+        let badge_part = if badge.is_empty() {
+            String::new()
+        } else {
+            format!(" [{badge}]")
+        };
+        let range_part = if range_hdr.is_empty() {
+            String::new()
+        } else {
+            format!(" range={range_hdr}")
+        };
+        let size_part = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|n| format!(" size={}", format_bytes(n)))
+            .unwrap_or_default();
+
+        log_msg(&format!(
+            "{client_ip} {method} {path} -> {status}{badge_part}{range_part}{size_part} ({elapsed_ms}ms)"
         ));
+    }
+
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_http_request(
+    req: Request<Body>,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    route: &V2Route,
+    client_ip: &str,
+    started: Instant,
+    client: HttpClient,
+    state: Arc<GatewayState>,
+) -> Response<Body> {
+    // 1. Registry V2 Root Ping
+    if *route == V2Route::RootPing && (*method == Method::GET || *method == Method::HEAD) {
+        return build_json_response(StatusCode::OK, &[], b"{}", *method == Method::HEAD);
     }
 
     // 2. Admin Management Endpoints
     match route {
-        V2Route::AdminStatus if method == Method::GET || method == Method::HEAD => {
-            return Ok(handle_admin_status(
-                query.as_deref(),
-                method == Method::HEAD,
-                &state,
-            ));
+        V2Route::AdminStatus if *method == Method::GET || *method == Method::HEAD => {
+            return handle_admin_status(query, *method == Method::HEAD, &state);
         }
-        V2Route::AdminRefresh if method == Method::POST => {
-            return Ok(handle_admin_refresh(req.into_body(), &state).await);
+        V2Route::AdminRefresh if *method == Method::POST => {
+            return handle_admin_refresh(req.into_body(), &state).await;
         }
-        V2Route::AdminTtl if method == Method::POST => {
-            return Ok(handle_admin_ttl(req.into_body(), &state).await);
+        V2Route::AdminTtl if *method == Method::POST => {
+            return handle_admin_ttl(req.into_body(), &state).await;
         }
         _ => {}
     }
 
     // 3. Write Operations & Resumable Upload Endpoints -> Private Hosted Registry
     if matches!(
-        method,
+        *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) || matches!(route, V2Route::BlobUpload { .. })
     {
-        return Ok(proxy_write_to_hosted(req, &route, &client, &state).await);
+        return proxy_write_to_hosted(req, route, &client, &state).await;
     }
 
-    if method != Method::GET && method != Method::HEAD {
-        return Ok(build_json_response(
+    if *method != Method::GET && *method != Method::HEAD {
+        return build_json_response(
             StatusCode::METHOD_NOT_ALLOWED,
             &[],
             br#"{"errors":[{"code":"UNSUPPORTED","message":"method not allowed"}]}"#,
             false,
-        ));
+        );
     }
 
     let req_headers = req.headers().clone();
-    let q_suffix = match query.as_deref() {
+    let q_suffix = match query {
         Some(q) if !q.is_empty() => format!("?{q}"),
         _ => String::new(),
     };
 
     // 4. Merged Catalog
-    if route == V2Route::Catalog {
-        return Ok(handle_catalog(
-            &method,
-            &q_suffix,
-            &req_headers,
-            &client,
-            &state,
-        )
-        .await);
+    if *route == V2Route::Catalog {
+        return handle_catalog(method, &q_suffix, &req_headers, &client, &state).await;
     }
 
     // 5. Smart Mutable-Tag Manifest Read
     if let V2Route::Manifest { repo, reference } = route {
-        return Ok(handle_manifest_read(
-            &method,
-            &repo,
-            &reference,
+        return handle_manifest_read(
+            method,
+            repo,
+            reference,
             &q_suffix,
             &req_headers,
             &client,
             &state,
         )
-        .await);
+        .await;
     }
 
     // 6. Zero-Copy Streaming Blob & Tags Read
     match route {
         V2Route::Blob { repo, digest } => {
             let subpath = format!("blobs/{digest}");
-            return Ok(handle_blob_or_tags_stream(
-                &method,
-                &repo,
+            return handle_blob_or_tags_stream(
+                method,
+                repo,
                 &subpath,
+                path,
                 &q_suffix,
                 &req_headers,
+                client_ip,
+                started,
+                true,
                 &client,
                 &state,
             )
-            .await);
+            .await;
         }
         V2Route::TagsList { repo } => {
-            return Ok(handle_blob_or_tags_stream(
-                &method,
-                &repo,
+            return handle_blob_or_tags_stream(
+                method,
+                repo,
                 "tags/list",
+                path,
                 &q_suffix,
                 &req_headers,
+                client_ip,
+                started,
+                false,
                 &client,
                 &state,
             )
-            .await);
+            .await;
         }
         _ => {}
     }
 
-    Ok(build_json_response(
+    build_json_response(
         StatusCode::NOT_FOUND,
         &[],
         br#"{"errors":[{"code":"NAME_UNKNOWN","message":"endpoint not found"}]}"#,
-        method == Method::HEAD,
-    ))
+        *method == Method::HEAD,
+    )
 }
 
 async fn handle_manifest_read(
@@ -551,7 +716,7 @@ async fn handle_manifest_read(
                 &path,
                 req_headers,
                 None,
-                Duration::from_secs(15),
+                LOCAL_BACKEND_TIMEOUT_SECS,
             )
             .await
             {
@@ -585,7 +750,7 @@ async fn handle_manifest_read(
             &cache_path,
             req_headers,
             default_accept,
-            Duration::from_secs(30),
+            state.config.manifest_timeout_secs,
         )
         .await;
 
@@ -617,8 +782,12 @@ async fn handle_manifest_read(
                 log_msg(&format!(
                     "Warning: cache digest lookup error for {cache_repo}@{short_ref}: {err}"
                 ));
+                let status = match err {
+                    BackendFetchError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+                    BackendFetchError::Other(_) => StatusCode::BAD_GATEWAY,
+                };
                 build_json_response(
-                    StatusCode::BAD_GATEWAY,
+                    status,
                     &[],
                     br#"{"errors":[{"code":"UNAVAILABLE","message":"cache backend unreachable"}]}"#,
                     is_head,
@@ -648,7 +817,7 @@ async fn handle_manifest_read(
             &digest_path,
             req_headers,
             cache_override_accept,
-            Duration::from_secs(10),
+            LOCAL_BACKEND_TIMEOUT_SECS,
         )
         .await
         {
@@ -699,7 +868,7 @@ async fn handle_manifest_read(
         &revalidate_path,
         req_headers,
         cache_override_accept,
-        Duration::from_secs(45),
+        state.config.manifest_timeout_secs,
     )
     .await;
 
@@ -761,7 +930,7 @@ async fn handle_manifest_read(
                 &fallback_path,
                 req_headers,
                 cache_override_accept,
-                Duration::from_secs(10),
+                LOCAL_BACKEND_TIMEOUT_SECS,
             )
             .await
             {
@@ -798,7 +967,13 @@ async fn handle_manifest_read(
 
     match revalidate_res {
         Ok(err_resp) => buffered_to_client_response(err_resp, None, is_head),
-        Err(_) => build_json_response(
+        Err(BackendFetchError::Timeout(_)) => build_json_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            &[],
+            br#"{"errors":[{"code":"UNAVAILABLE","message":"upstream registry timed out"}]}"#,
+            is_head,
+        ),
+        Err(BackendFetchError::Other(_)) => build_json_response(
             StatusCode::BAD_GATEWAY,
             &[],
             br#"{"errors":[{"code":"UNAVAILABLE","message":"upstream registry unreachable"}]}"#,
@@ -807,12 +982,105 @@ async fn handle_manifest_read(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn observe_blob_stream(
+    mut backend_body: Body,
+    expected_len: Option<u64>,
+    idle_timeout_secs: u64,
+    access_log: bool,
+    client_ip: String,
+    method: Method,
+    client_path: String,
+    status_code: u16,
+    backend_label: &'static str,
+    started: Instant,
+) -> Body {
+    let (mut sender, out_body) = Body::channel();
+
+    tokio::spawn(async move {
+        let mut transferred: u64 = 0;
+        let expected_suffix = expected_len
+            .map(|n| format!(" / {}", format_bytes(n)))
+            .unwrap_or_default();
+
+        loop {
+            let next_chunk =
+                run_with_optional_timeout(idle_timeout_secs, backend_body.data()).await;
+            match next_chunk {
+                Ok(Some(Ok(chunk))) => {
+                    let chunk_len = chunk.len() as u64;
+                    if sender.send_data(chunk).await.is_err() {
+                        let secs = started.elapsed().as_secs_f64();
+                        log_msg(&format!(
+                            "{client_ip} {method} {client_path} -> {status_code} [{backend_label}] client-disconnected after {}{expected_suffix} in {secs:.1}s",
+                            format_bytes(transferred)
+                        ));
+                        return;
+                    }
+                    transferred = transferred.saturating_add(chunk_len);
+                }
+                Ok(Some(Err(err))) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    log_msg(&format!(
+                        "Warning: {client_ip} {method} {client_path} -> {status_code} [{backend_label}] stream-error after {}{expected_suffix} in {secs:.1}s: {err}",
+                        format_bytes(transferred)
+                    ));
+                    sender.abort();
+                    return;
+                }
+                Ok(None) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    if let Some(expected) = expected_len {
+                        if transferred < expected {
+                            log_msg(&format!(
+                                "Warning: {client_ip} {method} {client_path} -> {status_code} [{backend_label}] stream-truncated {} / {} in {secs:.1}s",
+                                format_bytes(transferred),
+                                format_bytes(expected)
+                            ));
+                            sender.abort();
+                            return;
+                        }
+                    }
+                    if access_log {
+                        let mib_per_sec = if secs > 0.001 {
+                            (transferred as f64 / (1024.0 * 1024.0)) / secs
+                        } else {
+                            0.0
+                        };
+                        log_msg(&format!(
+                            "{client_ip} {method} {client_path} -> {status_code} [{backend_label}] stream-done {} in {secs:.1}s ({mib_per_sec:.2} MiB/s)",
+                            format_bytes(transferred)
+                        ));
+                    }
+                    return;
+                }
+                Err(_) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    log_msg(&format!(
+                        "Warning: {client_ip} {method} {client_path} -> {status_code} [{backend_label}] stream-idle-timeout ({idle_timeout_secs}s) after {}{expected_suffix} in {secs:.1}s",
+                        format_bytes(transferred)
+                    ));
+                    sender.abort();
+                    return;
+                }
+            }
+        }
+    });
+
+    out_body
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_blob_or_tags_stream(
     method: &Method,
     repo: &str,
     subpath: &str,
+    client_path: &str,
     q_suffix: &str,
     req_headers: &HeaderMap,
+    client_ip: &str,
+    started: Instant,
+    is_blob: bool,
     client: &HttpClient,
     state: &Arc<GatewayState>,
 ) -> Response<Body> {
@@ -820,37 +1088,45 @@ async fn handle_blob_or_tags_stream(
     let cache_repo = normalize_cache_repo(repo);
     let client_host = header_str(req_headers, "host");
     let client_proto = header_str(req_headers, "x-forwarded-proto");
+    let range_hdr = header_str(req_headers, "range");
 
-    let mut targets: Vec<(String, String)> = Vec::with_capacity(3);
+    let mut targets: Vec<(String, String, &'static str)> = Vec::with_capacity(3);
     if state.is_hosted_preferred(repo) {
         targets.push((
             state.config.hosted_backend_url.clone(),
             format!("/v2/{repo}/{subpath}{q_suffix}"),
+            "hosted",
         ));
         targets.push((
             state.config.cache_backend_url.clone(),
             format!("/v2/{cache_repo}/{subpath}{q_suffix}"),
+            "cache",
         ));
     } else {
         targets.push((
             state.config.cache_backend_url.clone(),
             format!("/v2/{cache_repo}/{subpath}{q_suffix}"),
+            "cache",
         ));
         targets.push((
             state.config.hosted_backend_url.clone(),
             format!("/v2/{repo}/{subpath}{q_suffix}"),
+            "hosted",
         ));
         if !repo.contains('/') {
             targets.push((
                 state.config.hosted_backend_url.clone(),
                 format!("/v2/library/{repo}/{subpath}{q_suffix}"),
+                "hosted",
             ));
         }
     }
 
     let mut last_error_response: Option<Response<Body>> = None;
+    let mut primary_failure: Option<PrimaryStreamFailure> = None;
+    let header_timeout_secs = state.config.blob_header_timeout_secs;
 
-    for (idx, (base_url, target_path)) in targets.iter().enumerate() {
+    for (idx, (base_url, target_path, backend_label)) in targets.iter().enumerate() {
         let full_url = format!("{base_url}{target_path}");
         let Ok(uri) = full_url.parse::<Uri>() else {
             continue;
@@ -868,8 +1144,8 @@ async fn handle_blob_or_tags_stream(
             continue;
         };
 
-        // Timeout applies only to receiving response headers; body streams directly with zero RAM buffering
-        match tokio::time::timeout(Duration::from_secs(60), client.request(out_req)).await {
+        // Timeout applies only to receiving response headers; body streams with per-chunk idle timeout
+        match run_with_optional_timeout(header_timeout_secs, client.request(out_req)).await {
             Ok(Ok(backend_resp)) => {
                 let code = backend_resp.status();
                 let acceptable = matches!(
@@ -904,17 +1180,74 @@ async fn handle_blob_or_tags_stream(
                     clean_headers.append(k.clone(), v.clone());
                 }
                 ensure_registry_api_header(&mut clean_headers);
-
-                let resp_out = {
-                    let mut r = Response::new(if is_head { Body::empty() } else { body });
-                    *r.status_mut() = code;
-                    *r.headers_mut() = clean_headers;
-                    r
-                };
+                clean_headers.insert(
+                    HeaderName::from_static("x-easy-mirror-source"),
+                    HeaderValue::from_static(backend_label),
+                );
 
                 if acceptable {
+                    let expected_len = clean_headers
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
+
+                    let should_observe = is_blob
+                        && !is_head
+                        && matches!(code, StatusCode::OK | StatusCode::PARTIAL_CONTENT);
+
+                    let out_body = if is_head {
+                        Body::empty()
+                    } else if should_observe {
+                        if state.config.access_log {
+                            let ttfb_ms = started.elapsed().as_millis();
+                            let range_part = if range_hdr.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" range={range_hdr}")
+                            };
+                            let size_part = expected_len
+                                .map(|n| format!(" size={}", format_bytes(n)))
+                                .unwrap_or_default();
+                            log_msg(&format!(
+                                "{client_ip} {method} {client_path} -> {} [{backend_label}] stream-start{range_part}{size_part} (ttfb {ttfb_ms}ms)",
+                                code.as_u16()
+                            ));
+                        }
+                        observe_blob_stream(
+                            body,
+                            expected_len,
+                            state.config.blob_idle_timeout_secs,
+                            state.config.access_log,
+                            client_ip.to_string(),
+                            method.clone(),
+                            client_path.to_string(),
+                            code.as_u16(),
+                            backend_label,
+                            started,
+                        )
+                    } else {
+                        body
+                    };
+
+                    let mut resp_out = Response::new(out_body);
+                    *resp_out.status_mut() = code;
+                    *resp_out.headers_mut() = clean_headers;
+                    if should_observe {
+                        resp_out.extensions_mut().insert(StreamAccessLogged);
+                    }
                     return resp_out;
                 }
+
+                if idx == 0 && code != StatusCode::NOT_FOUND {
+                    log_msg(&format!(
+                        "Warning: {client_ip} {method} {client_path} [{backend_label}] returned HTTP {} from {full_url}",
+                        code.as_u16()
+                    ));
+                }
+
+                let mut resp_out = Response::new(if is_head { Body::empty() } else { body });
+                *resp_out.status_mut() = code;
+                *resp_out.headers_mut() = clean_headers;
 
                 if idx == 0 || code != StatusCode::NOT_FOUND {
                     last_error_response = Some(resp_out);
@@ -922,27 +1255,47 @@ async fn handle_blob_or_tags_stream(
             }
             Ok(Err(err)) => {
                 if idx == 0 {
+                    primary_failure = Some(PrimaryStreamFailure::Transport);
                     log_msg(&format!(
-                        "Warning: stream attempt error on {full_url}: {err}"
+                        "Warning: {client_ip} {method} {client_path} [{backend_label}] stream attempt error on {full_url}: {err}"
                     ));
                 }
             }
             Err(_) => {
                 if idx == 0 {
-                    log_msg(&format!("Warning: stream header timeout on {full_url}"));
+                    primary_failure = Some(PrimaryStreamFailure::Timeout);
+                    log_msg(&format!(
+                        "Warning: {client_ip} {method} {client_path} [{backend_label}] stream header timeout ({header_timeout_secs}s) on {full_url}"
+                    ));
                 }
             }
         }
     }
 
-    last_error_response.unwrap_or_else(|| {
-        build_json_response(
+    if let Some(err_resp) = last_error_response {
+        return err_resp;
+    }
+
+    match primary_failure {
+        Some(PrimaryStreamFailure::Timeout) => build_json_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            &[],
+            br#"{"errors":[{"code":"UNAVAILABLE","message":"upstream registry timed out"}]}"#,
+            is_head,
+        ),
+        Some(PrimaryStreamFailure::Transport) => build_json_response(
+            StatusCode::BAD_GATEWAY,
+            &[],
+            br#"{"errors":[{"code":"UNAVAILABLE","message":"upstream registry unreachable"}]}"#,
+            is_head,
+        ),
+        None => build_json_response(
             StatusCode::NOT_FOUND,
             &[],
             br#"{"errors":[{"code":"BLOB_UNKNOWN","message":"blob unknown to registry"}]}"#,
             is_head,
-        )
-    })
+        ),
+    }
 }
 
 async fn proxy_write_to_hosted(
@@ -1040,6 +1393,10 @@ async fn proxy_write_to_hosted(
         clean_headers.append(k.clone(), v.clone());
     }
     ensure_registry_api_header(&mut clean_headers);
+    clean_headers.insert(
+        HeaderName::from_static("x-easy-mirror-source"),
+        HeaderValue::from_static("hosted-write"),
+    );
 
     let mut out = Response::new(if is_head { Body::empty() } else { resp_body });
     *out.status_mut() = status;
@@ -1075,7 +1432,7 @@ async fn handle_catalog(
             &path,
             req_headers,
             None,
-            Duration::from_secs(10),
+            LOCAL_BACKEND_TIMEOUT_SECS,
         )
         .await
         {

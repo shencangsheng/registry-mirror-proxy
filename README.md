@@ -41,6 +41,10 @@ flowchart LR
 | `DOCKER_TAG_TTL` | `60` | Mutable tag debounce window in seconds (`0` = revalidate on every pull) |
 | `DOCKER_PRIVATE_PREFIXES` | *(empty)* | Comma-separated private repo prefixes (e.g. `mycorp,internal`) |
 | `GATEWAY_STATE_FILE` | `/var/lib/registry/.easy-gateway-state.json` | Persistent known digests & private repo index |
+| `GATEWAY_ACCESS_LOG` | `true` | Enable per-request access & blob stream lifecycle logging (`true`/`false`) |
+| `GATEWAY_MANIFEST_TIMEOUT_SECS` | `180` | Upstream manifest request timeout in seconds (`0` = unlimited) |
+| `GATEWAY_BLOB_HEADER_TIMEOUT_SECS` | `300` | Blob response header wait timeout in seconds (`0` = unlimited) |
+| `GATEWAY_BLOB_IDLE_TIMEOUT_SECS` | `600` | Blob stream per-chunk idle timeout in seconds (`0` = unlimited) |
 
 ## CLI & Admin API
 

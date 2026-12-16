@@ -10,7 +10,10 @@ use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
 use serde_json::{json, Value};
 
-use crate::config::{parse_cli_args, CliCommand, GatewayConfig};
+use crate::config::{
+    parse_bool_flag, parse_cli_args, CliCommand, GatewayConfig, DEFAULT_BLOB_HEADER_TIMEOUT_SECS,
+    DEFAULT_BLOB_IDLE_TIMEOUT_SECS, DEFAULT_MANIFEST_TIMEOUT_SECS, VERSION,
+};
 use crate::proxy::{
     build_http_client, classify_v2_path, handle_http_request, rewrite_location_header, V2Route,
 };
@@ -505,6 +508,10 @@ async fn test_end_to_end_gateway_mutable_tags_singleflight_push_and_warmer() {
         state_file: tmp_state_path.to_string_lossy().to_string(),
         initial_tag_ttl_secs: 60,
         private_prefixes: vec![],
+        access_log: true,
+        manifest_timeout_secs: DEFAULT_MANIFEST_TIMEOUT_SECS,
+        blob_header_timeout_secs: DEFAULT_BLOB_HEADER_TIMEOUT_SECS,
+        blob_idle_timeout_secs: DEFAULT_BLOB_IDLE_TIMEOUT_SECS,
     };
 
     let gw_state = Arc::new(GatewayState::new(cfg));
@@ -813,7 +820,7 @@ async fn test_end_to_end_gateway_mutable_tags_singleflight_push_and_warmer() {
 
     // Verify status endpoint (JSON + brief text format) and merged _catalog
     let brief = fetch_local_status(&gw_url).await.expect("brief status");
-    assert!(brief.contains("Engine: Rust v2.0.0"));
+    assert!(brief.contains(&format!("Engine: Rust v{VERSION}")));
     assert!(brief.contains("Private Repos: 1"));
 
     let cat_resp = http
@@ -828,4 +835,158 @@ async fn test_end_to_end_gateway_mutable_tags_singleflight_push_and_warmer() {
     assert_eq!(repos.len(), 3);
 
     let _ = std::fs::remove_file(&tmp_state_path);
+}
+
+#[test]
+fn test_parse_bool_flag() {
+    assert!(parse_bool_flag("true", false));
+    assert!(parse_bool_flag("1", false));
+    assert!(parse_bool_flag("yes", false));
+    assert!(parse_bool_flag("ON", false));
+    assert!(!parse_bool_flag("false", true));
+    assert!(!parse_bool_flag("0", true));
+    assert!(!parse_bool_flag("no", true));
+    assert!(!parse_bool_flag("off", true));
+    assert!(parse_bool_flag("invalid", true));
+    assert!(!parse_bool_flag("invalid", false));
+}
+
+#[tokio::test]
+async fn test_blob_timeout_returns_504_and_idle_timeout_aborts_stream() {
+    let mock_hosted = Arc::new(MockHostedBackend::new());
+    let hosted_addr = spawn_mock_hosted(Arc::clone(&mock_hosted)).await;
+
+    // Mock cache that simulates:
+    // - /blobs/sha256:slowheader -> delays 3s before responding (exceeds 1s header timeout)
+    // - /blobs/sha256:stallstream -> sends 200 + 1 chunk, then stalls 3s (exceeds 1s idle timeout)
+    // - /blobs/sha256:fastok -> streams 2 chunks cleanly
+    let slow_builder = Server::try_bind(&SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind slow");
+    let slow_addr = slow_builder.local_addr();
+    let slow_svc = make_service_fn(|_| async {
+        Ok::<_, Infallible>(service_fn(|req: Request<Body>| async move {
+            let path = req.uri().path().to_string();
+            if path.ends_with("/blobs/sha256:slowheader") {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                return Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from("too-late"))
+                        .expect("slow header resp"),
+                );
+            }
+            if path.ends_with("/blobs/sha256:stallstream") {
+                let (mut tx, body) = Body::channel();
+                tokio::spawn(async move {
+                    let _ = tx.send_data(hyper::body::Bytes::from_static(b"part1")).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = tx.send_data(hyper::body::Bytes::from_static(b"part2")).await;
+                });
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Length", "10")
+                    .body(body)
+                    .expect("stall stream resp"));
+            }
+            if path.ends_with("/blobs/sha256:fastok") {
+                let (mut tx, body) = Body::channel();
+                tokio::spawn(async move {
+                    let _ = tx.send_data(hyper::body::Bytes::from_static(b"hello-")).await;
+                    let _ = tx.send_data(hyper::body::Bytes::from_static(b"world")).await;
+                });
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Length", "11")
+                    .body(body)
+                    .expect("fast ok resp"));
+            }
+            Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::empty())
+                .expect("404 resp"))
+        }))
+    });
+    tokio::spawn(slow_builder.serve(slow_svc));
+
+    let cfg = GatewayConfig {
+        listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        cache_backend_url: format!("http://{slow_addr}"),
+        hosted_backend_url: format!("http://{hosted_addr}"),
+        state_file: String::new(),
+        initial_tag_ttl_secs: 60,
+        private_prefixes: vec![],
+        access_log: true,
+        manifest_timeout_secs: 5,
+        blob_header_timeout_secs: 1,
+        blob_idle_timeout_secs: 1,
+    };
+
+    let gw_state = Arc::new(GatewayState::new(cfg));
+    let gw_client = build_http_client();
+    let gw_builder = Server::try_bind(&SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind gw");
+    let gw_addr = gw_builder.local_addr();
+    let gw_url = format!("http://{gw_addr}");
+
+    let state_for_srv = Arc::clone(&gw_state);
+    let client_for_srv = gw_client.clone();
+    let make_svc = make_service_fn(move |_| {
+        let st = Arc::clone(&state_for_srv);
+        let cl = client_for_srv.clone();
+        async move {
+            Ok::<_, Infallible>(service_fn(move |req| {
+                handle_http_request(req, cl.clone(), Arc::clone(&st))
+            }))
+        }
+    });
+    tokio::spawn(gw_builder.serve(make_svc));
+
+    let http = build_http_client();
+
+    // 1. Header timeout on cache backend must return 504 Gateway Timeout (not 404 BLOB_UNKNOWN)
+    let resp_504 = http
+        .get(
+            format!("{gw_url}/v2/library/python/blobs/sha256:slowheader")
+                .parse()
+                .expect("slowheader uri"),
+        )
+        .await
+        .expect("504 request");
+    assert_eq!(resp_504.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    // 2. Stalled blob stream must abort cleanly on idle timeout instead of hanging
+    let resp_stall = http
+        .get(
+            format!("{gw_url}/v2/library/python/blobs/sha256:stallstream")
+                .parse()
+                .expect("stallstream uri"),
+        )
+        .await
+        .expect("stall request");
+    assert_eq!(resp_stall.status(), StatusCode::OK);
+    let read_res = hyper::body::to_bytes(resp_stall.into_body()).await;
+    assert!(
+        read_res.is_err(),
+        "stalled blob stream must error out when idle timeout aborts transfer"
+    );
+
+    // 3. Normal streamed blob delivers full payload and tags source header
+    let resp_ok = http
+        .get(
+            format!("{gw_url}/v2/library/python/blobs/sha256:fastok")
+                .parse()
+                .expect("fastok uri"),
+        )
+        .await
+        .expect("fastok request");
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(
+        resp_ok
+            .headers()
+            .get("x-easy-mirror-source")
+            .and_then(|v| v.to_str().ok()),
+        Some("cache")
+    );
+    let ok_bytes = hyper::body::to_bytes(resp_ok.into_body())
+        .await
+        .expect("read fastok body");
+    assert_eq!(ok_bytes.as_ref(), b"hello-world");
 }

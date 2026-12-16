@@ -7,7 +7,10 @@ use hyper::{Body, Method, Request, StatusCode, Uri};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::proxy::{build_http_client, HttpClient, FULL_MANIFEST_ACCEPT};
+use crate::config::{
+    DEFAULT_BLOB_HEADER_TIMEOUT_SECS, DEFAULT_BLOB_IDLE_TIMEOUT_SECS, DEFAULT_MANIFEST_TIMEOUT_SECS,
+};
+use crate::proxy::{build_http_client, run_with_optional_timeout, HttpClient, FULL_MANIFEST_ACCEPT};
 use crate::state::parse_image_spec;
 
 #[derive(Debug, Default, Deserialize)]
@@ -83,12 +86,42 @@ pub async fn fetch_local_status(base_url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn warm_images(base_url: &str, images: &[String], all_arch: bool) -> Result<(), String> {
+    warm_images_with_timeouts(
+        base_url,
+        images,
+        all_arch,
+        DEFAULT_MANIFEST_TIMEOUT_SECS,
+        DEFAULT_BLOB_HEADER_TIMEOUT_SECS,
+        DEFAULT_BLOB_IDLE_TIMEOUT_SECS,
+    )
+    .await
+}
+
+pub async fn warm_images_with_timeouts(
+    base_url: &str,
+    images: &[String],
+    all_arch: bool,
+    manifest_timeout_secs: u64,
+    blob_header_timeout_secs: u64,
+    blob_idle_timeout_secs: u64,
+) -> Result<(), String> {
     let client = build_http_client();
     let mut failures = 0usize;
 
     for img in images {
-        if let Err(err) = warm_single_image(&client, base_url, img, all_arch).await {
+        if let Err(err) = warm_single_image(
+            &client,
+            base_url,
+            img,
+            all_arch,
+            manifest_timeout_secs,
+            blob_header_timeout_secs,
+            blob_idle_timeout_secs,
+        )
+        .await
+        {
             eprintln!("  [ERROR] Failed to warm '{img}': {err}");
             failures += 1;
         }
@@ -106,6 +139,9 @@ pub async fn warm_single_image(
     base_url: &str,
     image_spec: &str,
     all_arch: bool,
+    manifest_timeout_secs: u64,
+    blob_header_timeout_secs: u64,
+    blob_idle_timeout_secs: u64,
 ) -> Result<(), String> {
     let (repo, reference) = parse_image_spec(image_spec);
 
@@ -124,7 +160,8 @@ pub async fn warm_single_image(
     }
 
     // 2. Fetch top-level manifest or multi-arch index
-    let (top_doc, top_digest) = fetch_manifest_doc(client, base_url, &repo, &reference).await?;
+    let (top_doc, top_digest) =
+        fetch_manifest_doc(client, base_url, &repo, &reference, manifest_timeout_secs).await?;
     let target_arch = detect_oci_arch();
     let mut leaf_docs: Vec<ManifestDocument> = Vec::new();
 
@@ -157,8 +194,14 @@ pub async fn warm_single_image(
         }
 
         for item in selected {
-            let (child_doc, _) =
-                fetch_manifest_doc(client, base_url, &repo, &item.digest).await?;
+            let (child_doc, _) = fetch_manifest_doc(
+                client,
+                base_url,
+                &repo,
+                &item.digest,
+                manifest_timeout_secs,
+            )
+            .await?;
             leaf_docs.push(child_doc);
         }
     } else {
@@ -197,7 +240,15 @@ pub async fn warm_single_image(
                 continue;
             }
             total_blobs += 1;
-            total_bytes += stream_blob_discard(client, base_url, &repo, &digest).await?;
+            total_bytes += stream_blob_discard(
+                client,
+                base_url,
+                &repo,
+                &digest,
+                blob_header_timeout_secs,
+                blob_idle_timeout_secs,
+            )
+            .await?;
         }
     }
 
@@ -214,6 +265,7 @@ async fn fetch_manifest_doc(
     base_url: &str,
     repo: &str,
     reference: &str,
+    timeout_secs: u64,
 ) -> Result<(ManifestDocument, String), String> {
     let url = format!("{base_url}/v2/{repo}/manifests/{reference}");
     let uri: Uri = url
@@ -227,9 +279,9 @@ async fn fetch_manifest_doc(
         .body(Body::empty())
         .map_err(|e| format!("request build error: {e}"))?;
 
-    let resp = tokio::time::timeout(Duration::from_secs(60), client.request(req))
+    let resp = run_with_optional_timeout(timeout_secs, client.request(req))
         .await
-        .map_err(|_| format!("timeout fetching manifest {repo}:{reference}"))?
+        .map_err(|_| format!("timeout ({timeout_secs}s) fetching manifest {repo}:{reference}"))?
         .map_err(|e| format!("network error fetching manifest {repo}:{reference}: {e}"))?;
 
     if resp.status() != StatusCode::OK {
@@ -246,13 +298,12 @@ async fn fetch_manifest_doc(
         .unwrap_or(reference)
         .to_string();
 
-    let raw_bytes = tokio::time::timeout(
-        Duration::from_secs(60),
-        hyper::body::to_bytes(resp.into_body()),
-    )
-    .await
-    .map_err(|_| format!("timeout reading manifest body {repo}:{reference}"))?
-    .map_err(|e| format!("error reading manifest body {repo}:{reference}: {e}"))?;
+    let raw_bytes = run_with_optional_timeout(timeout_secs, hyper::body::to_bytes(resp.into_body()))
+        .await
+        .map_err(|_| {
+            format!("timeout ({timeout_secs}s) reading manifest body {repo}:{reference}")
+        })?
+        .map_err(|e| format!("error reading manifest body {repo}:{reference}: {e}"))?;
 
     let doc: ManifestDocument = serde_json::from_slice(&raw_bytes)
         .map_err(|e| format!("invalid manifest JSON for {repo}:{reference}: {e}"))?;
@@ -265,6 +316,8 @@ async fn stream_blob_discard(
     base_url: &str,
     repo: &str,
     digest: &str,
+    header_timeout_secs: u64,
+    idle_timeout_secs: u64,
 ) -> Result<u64, String> {
     let url = format!("{base_url}/v2/{repo}/blobs/{digest}");
     let uri: Uri = url
@@ -276,9 +329,9 @@ async fn stream_blob_discard(
         .body(Body::empty())
         .map_err(|e| format!("request build error: {e}"))?;
 
-    let resp = tokio::time::timeout(Duration::from_secs(60), client.request(req))
+    let resp = run_with_optional_timeout(header_timeout_secs, client.request(req))
         .await
-        .map_err(|_| format!("timeout requesting blob {digest}"))?
+        .map_err(|_| format!("timeout ({header_timeout_secs}s) requesting blob {digest}"))?
         .map_err(|e| format!("network error requesting blob {digest}: {e}"))?;
 
     if resp.status() != StatusCode::OK {
@@ -287,9 +340,11 @@ async fn stream_blob_discard(
 
     let mut body = resp.into_body();
     let mut downloaded = 0u64;
-    while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(120), body.data())
+    while let Some(chunk_res) = run_with_optional_timeout(idle_timeout_secs, body.data())
         .await
-        .map_err(|_| format!("stream read timeout on blob {digest}"))?
+        .map_err(|_| {
+            format!("stream idle timeout ({idle_timeout_secs}s) on blob {digest} after {downloaded} bytes")
+        })?
     {
         let chunk = chunk_res.map_err(|e| format!("stream error on blob {digest}: {e}"))?;
         downloaded += chunk.len() as u64;

@@ -3,6 +3,10 @@ use std::net::{IpAddr, SocketAddr};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub const DEFAULT_MANIFEST_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_BLOB_HEADER_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_BLOB_IDLE_TIMEOUT_SECS: u64 = 600;
+
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub listen_addr: SocketAddr,
@@ -11,6 +15,10 @@ pub struct GatewayConfig {
     pub state_file: String,
     pub initial_tag_ttl_secs: u64,
     pub private_prefixes: Vec<String>,
+    pub access_log: bool,
+    pub manifest_timeout_secs: u64,
+    pub blob_header_timeout_secs: u64,
+    pub blob_idle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +72,20 @@ impl GatewayConfig {
             .map(|p| format!("{p}/"))
             .collect();
 
+        let access_log = env_bool("GATEWAY_ACCESS_LOG", true);
+        let manifest_timeout_secs = env_u64(
+            "GATEWAY_MANIFEST_TIMEOUT_SECS",
+            DEFAULT_MANIFEST_TIMEOUT_SECS,
+        );
+        let blob_header_timeout_secs = env_u64(
+            "GATEWAY_BLOB_HEADER_TIMEOUT_SECS",
+            DEFAULT_BLOB_HEADER_TIMEOUT_SECS,
+        );
+        let blob_idle_timeout_secs = env_u64(
+            "GATEWAY_BLOB_IDLE_TIMEOUT_SECS",
+            DEFAULT_BLOB_IDLE_TIMEOUT_SECS,
+        );
+
         Self {
             listen_addr: SocketAddr::new(ip, port),
             cache_backend_url,
@@ -71,8 +93,32 @@ impl GatewayConfig {
             state_file,
             initial_tag_ttl_secs,
             private_prefixes,
+            access_log,
+            manifest_timeout_secs,
+            blob_header_timeout_secs,
+            blob_idle_timeout_secs,
         }
     }
+}
+
+pub fn parse_bool_flag(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    env_non_empty(key)
+        .map(|v| parse_bool_flag(&v, default))
+        .unwrap_or(default)
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    env_non_empty(key)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -173,8 +219,12 @@ ENVIRONMENT VARIABLES:
     GATEWAY_LISTEN_PORT      Listen TCP port (default: 3000)
     CACHE_BACKEND_URL        Pull-through cache registry URL (default: http://docker-registry-cache:5001)
     HOSTED_BACKEND_URL       Private hosted registry URL (default: http://docker-registry:5000)
-    DOCKER_TAG_TTL           Mutable tag digest debounce window in seconds (default: 60, 0 = always revalidate)
-    DOCKER_PRIVATE_PREFIXES  Comma-separated private repo prefixes routed to hosted first
-    GATEWAY_STATE_FILE       Persistent state JSON path (default: /var/lib/registry/.easy-gateway-state.json)"
+    DOCKER_TAG_TTL                   Mutable tag digest debounce window in seconds (default: 60, 0 = always revalidate)
+    DOCKER_PRIVATE_PREFIXES          Comma-separated private repo prefixes routed to hosted first
+    GATEWAY_STATE_FILE               Persistent state JSON path (default: /var/lib/registry/.easy-gateway-state.json)
+    GATEWAY_ACCESS_LOG               Enable per-request & blob stream logging (default: true)
+    GATEWAY_MANIFEST_TIMEOUT_SECS    Upstream manifest request timeout in seconds (default: 180, 0 = unlimited)
+    GATEWAY_BLOB_HEADER_TIMEOUT_SECS Blob response-header wait timeout in seconds (default: 300, 0 = unlimited)
+    GATEWAY_BLOB_IDLE_TIMEOUT_SECS   Blob stream per-chunk idle timeout in seconds (default: 600, 0 = unlimited)"
     );
 }

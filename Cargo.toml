@@ -1,6 +1,6 @@
 [package]
 name = "registry-mirror-proxy"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "High-performance OCI Registry V2 Smart Pull-Through & Group Gateway without docker.sock"
 license = "MIT"
